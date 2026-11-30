@@ -7,7 +7,7 @@
 ---
 
 ## Requirements
-- QGIS **3.34** or newer (ships with **Python 3.10**).
+- QGIS **3.34** or newer, including **QGIS 4** (Qt 6). QGIS 3.34+ ships with **Python 3.10**.
 - Python packages in the QGIS env: `pandas`, `scikit-learn` (optional: `scipy`).
 - Processing **SAGA** provider enabled.
 
@@ -50,7 +50,7 @@
 
 ## Requirements
 
-- **QGIS ≥ 3.34** (bundled Python 3.10+).
+- **QGIS ≥ 3.34**, including **QGIS 4** (bundled Python 3.10+).
 - Python deps (in the same QGIS env):
   - `pandas` (tables I/O and cleaning)
   - `scikit-learn` (PCA, StandardScaler, KMeans, **Silhouette**)

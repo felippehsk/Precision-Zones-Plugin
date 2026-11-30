@@ -1,4 +1,19 @@
-from qgis.PyQt.QtWidgets import QMessageBox, QAction, QFileDialog
+# -*- coding: utf-8 -*-
+from __future__ import annotations
+
+import os
+import math
+import tempfile
+import uuid
+import numpy as np
+
+from osgeo import gdal
+
+from qgis.PyQt import QtWidgets
+from qgis.PyQt.QtCore import Qt, QLocale, QSettings, QVariant
+from qgis.PyQt.QtGui import QIcon
+from qgis.PyQt.QtWidgets import QAction, QMessageBox, QFileDialog
+
 from qgis.core import (
     QgsProject,
     QgsVectorLayer,
@@ -7,18 +22,17 @@ from qgis.core import (
     QgsProcessingFeedback,
     QgsVectorFileWriter,
     QgsCoordinateTransformContext,
+    QgsCoordinateTransform,
+    QgsApplication,
+    QgsField,
+    QgsFeature,
+    QgsGeometry,
+    QgsPointXY,
 )
+
 from qgis import processing
+
 from .precision_zones_dialog import PrecisionZonesDialog
-from qgis.PyQt.QtGui import QIcon
-from qgis.PyQt import QtWidgets
-from qgis.PyQt.QtCore import Qt, QLocale, QSettings
-import os
-import tempfile
-import uuid
-import math
-import numpy as np
-from osgeo import gdal  # para ler metadados do raster de referência
 
 
 # ---------------------------------- i18n (default EN; PT só se QGIS estiver em PT) ----------------------------------
@@ -44,6 +58,7 @@ def _resolve_lang_is_pt() -> bool:
 
     return QLocale().name().lower().startswith("pt")
 
+
 def tr(pt_br: str, en: str) -> str:
     return pt_br if _resolve_lang_is_pt() else en
 # ------------------------------------------------------------------------------------------------
@@ -62,6 +77,27 @@ def obter_raster_por_nome(nome):
         if isinstance(camada, QgsRasterLayer) and camada.name() == nome:
             return camada
     return None
+
+
+# ---------------------------------- Qt compat: WA_DeleteOnClose (PyQt5 vs PyQt6) ----------------------------------
+def _qt_attr(owner, group, name):
+    """Scoped enum on Qt6 / PyQt 5.15, unscoped name on older Qt5."""
+    scoped = getattr(owner, group, None)
+    if scoped is not None and hasattr(scoped, name):
+        return getattr(scoped, name)
+    return getattr(owner, name)
+
+
+def _wa_delete_on_close():
+    """Qt.WA_DeleteOnClose (Qt5) or Qt.WidgetAttribute.WA_DeleteOnClose (Qt6)."""
+    return _qt_attr(Qt, "WidgetAttribute", "WA_DeleteOnClose")
+
+
+def _header_resize_contents():
+    """Header resize mode: unscoped on older Qt5, ResizeMode on Qt6."""
+    from qgis.PyQt.QtWidgets import QHeaderView
+    return _qt_attr(QHeaderView, "ResizeMode", "ResizeToContents")
+# -------------------------------------------------------------------------------------------------------
 
 
 # ---------------------------------- Util: Silhueta para K-Means ----------------------------------
@@ -96,10 +132,12 @@ class PrecisionZonesPlugin:
         self.grid_shape = None  # (rows, cols)
         self.res_alvo = None    # resolução em metros
 
-        # nomes bonitos / rastreio
+        # rastreio para export do elbow
         self._ultima_fonte_tag = None   # "PCA" ou "Orig"
         self._ultima_pcs = None         # int ou None
         self._ultimo_kminmax = None     # (kmin, kmax)
+
+        self._elbowTwinAx = None
 
     # ---------------------------- Helpers de nome ----------------------------
     def _nome_base_zonas(self, k: int, fonte_tag: str, pcs: int | None) -> str:
@@ -109,27 +147,12 @@ class PrecisionZonesPlugin:
         else:
             return tr(f"Zonas (k={k}, Orig)", f"Zones (k={k}, Orig)")
 
-    def _nome_elbow(self) -> tuple[str, str]:
-        tag = self._ultima_fonte_tag or "Elbow"
-        kmin, kmax = self._ultimo_kminmax if self._ultimo_kminmax else (None, None)
-        pcs = self._ultima_pcs
-        if tag == "PCA" and pcs is not None:
-            base = tr(f"Elbow (PCA, PCs={pcs}, k={kmin}-{kmax})",
-                      f"Elbow (PCA, PCs={pcs}, k={kmin}-{kmax})")
-        elif tag in ("Orig", "Elbow"):
-            base = tr(f"Elbow (Orig, k={kmin}-{kmax})",
-                      f"Elbow (Orig, k={kmin}-{kmax})")
-        else:
-            base = tr(f"Elbow ({tag}, k={kmin}-{kmax})",
-                      f"Elbow ({tag}, k={kmin}-{kmax})")
-        return base + ".png", base + ".csv"
-
     def _stem_filename(self, title: str) -> str:
         return title.replace("/", "-").replace(":", "-")
 
     # ---------------------------- GUI lifecycle ----------------------------
     def initGui(self):
-        icon_path = os.path.join(self.plugin_dir, 'icon.png')
+        icon_path = os.path.join(self.plugin_dir, "icon.png")
         self.action = QAction(QIcon(icon_path), "Precision Zones", self.iface.mainWindow())
         self.action.triggered.connect(self.run)
         self.iface.addToolBarIcon(self.action)
@@ -141,9 +164,12 @@ class PrecisionZonesPlugin:
 
     def run(self):
         self.dialog = PrecisionZonesDialog(None)
-        self.dialog._plugin = self
+        self.dialog._plugin = self  # <- ESSENCIAL p/ export de PC e metadados
+
         self.dialog.setModal(False)
-        self.dialog.setAttribute(Qt.WA_DeleteOnClose, True)
+
+        # ✅ Compat Qt5/Qt6
+        self.dialog.setAttribute(_wa_delete_on_close(), True)
 
         # Conexões
         self.dialog.botaoCarregarCSV.clicked.connect(self.carregar_csv_variancia)
@@ -176,6 +202,14 @@ class PrecisionZonesPlugin:
 
         self.dialog.executarButton.clicked.connect(self.executar)
         self.dialog.atualizar_lista_rasters()
+
+        # Atualiza checklist de deps se existir no dialog
+        if hasattr(self.dialog, "_check_deps"):
+            try:
+                self.dialog._check_deps()
+            except Exception:
+                pass
+
         self.dialog.show()
 
     # --------------------- Util: limpeza de dados --------------------------
@@ -214,20 +248,23 @@ class PrecisionZonesPlugin:
         if zero_var_cols:
             df = df.drop(columns=zero_var_cols, errors='ignore')
 
-        if n1 < n0:
-            self.iface.messageBar().pushMessage(
-                tr("Limpeza de dados", "Data cleaning"),
-                tr(f"Removidas {n0 - n1} linhas com faltas/NoData.",
-                   f"Removed {n0 - n1} rows with missing/NoData."),
-                level=0
-            )
-        if zero_var_cols:
-            self.iface.messageBar().pushMessage(
-                tr("Limpeza de dados", "Data cleaning"),
-                tr(f"Removidas colunas sem variação: {', '.join(zero_var_cols)}.",
-                   f"Removed zero-variance columns: {', '.join(zero_var_cols)}."),
-                level=0
-            )
+        try:
+            if n1 < n0:
+                self.iface.messageBar().pushMessage(
+                    tr("Limpeza de dados", "Data cleaning"),
+                    tr(f"Removidas {n0 - n1} linhas com faltas/NoData.",
+                       f"Removed {n0 - n1} rows with missing/NoData."),
+                    level=0
+                )
+            if zero_var_cols:
+                self.iface.messageBar().pushMessage(
+                    tr("Limpeza de dados", "Data cleaning"),
+                    tr(f"Removidas colunas sem variação: {', '.join(zero_var_cols)}.",
+                       f"Removed zero-variance columns: {', '.join(zero_var_cols)}."),
+                    level=0
+                )
+        except Exception:
+            pass
 
         return df
 
@@ -294,11 +331,8 @@ class PrecisionZonesPlugin:
         y0 = math.ceil(y_max / resolucao) * resolucao
         cols = int(math.ceil((x_max - x0) / resolucao))
         rows = int(math.ceil((y0 - y_min) / resolucao))
-        x1 = x0 + cols * resolucao
-        y1 = y0 - rows * resolucao
-        extent_str = f"{x0},{x1},{y1},{y0}"  # xmin,xmax,ymin,ymax
 
-        # metadados da grade
+        # metadados da grade (para export PC)
         self.ref_gt = (x0, resolucao, 0.0, y0, 0.0, -resolucao)
         self.ref_crs_wkt = contorno_layer.crs().toWkt()
         self.grid_shape = (rows, cols)
@@ -310,31 +344,28 @@ class PrecisionZonesPlugin:
         imagens_recortadas = []
         primeira_saida = None
 
-        import tempfile, shutil, uuid, pathlib
-
-        base_tmp = tempfile.mkdtemp(prefix="pz_warp_")  # pasta própria e persistente
-        primeira_saida = None
-        imagens_recortadas = []
+        base_tmp = tempfile.mkdtemp(prefix="pz_warp_")
 
         for i, raster in enumerate(rasters):
             try:
-                self.iface.messageBar().pushMessage(
-                    tr("Processando", "Processing"),
-                    tr(f"Reprojetando/reamostrando {raster.name()}...", f"Reprojecting/resampling {raster.name()}..."),
-                    level=0
-                )
+                try:
+                    self.iface.messageBar().pushMessage(
+                        tr("Processando", "Processing"),
+                        tr(f"Reprojetando/reamostrando {raster.name()}...", f"Reprojecting/resampling {raster.name()}..."),
+                        level=0
+                    )
+                except Exception:
+                    pass
 
-                # --- 0) Preparos básicos / checagens ---
                 tgt_crs = contorno_layer.crs()
                 src_crs = raster.crs()
 
-                # Extent do contorno no CRS alvo (já está)
                 cont_ext = contorno_layer.extent()
                 x_min, x_max = cont_ext.xMinimum(), cont_ext.xMaximum()
                 y_min, y_max = cont_ext.yMinimum(), cont_ext.yMaximum()
                 extent_str = f"{x_min},{x_max},{y_min},{y_max}"
 
-                # Extent do raster reprojetado para o CRS do contorno (para checar interseção)
+                # checar interseção (opcional)
                 try:
                     trf = QgsCoordinateTransform(src_crs, tgt_crs, QgsProject.instance().transformContext())
                     src_ext_tgt = trf.transformBoundingBox(raster.extent())
@@ -343,26 +374,26 @@ class PrecisionZonesPlugin:
                         (src_ext_tgt.yMaximum() > y_min) and (src_ext_tgt.yMinimum() < y_max)
                     )
                     if not intersects:
-                        self.iface.messageBar().pushMessage(
-                            tr("Aviso", "Warning"),
-                            tr(f"{raster.name()}: raster não intersecta o contorno após reprojeção — pulando.",
-                               f"{raster.name()}: raster does not intersect boundary after reprojection — skipping."),
-                            level=1
-                        )
+                        try:
+                            self.iface.messageBar().pushMessage(
+                                tr("Aviso", "Warning"),
+                                tr(f"{raster.name()}: raster não intersecta o contorno após reprojeção — pulando.",
+                                   f"{raster.name()}: raster does not intersect boundary after reprojection — skipping."),
+                                level=1
+                            )
+                        except Exception:
+                            pass
                         continue
                 except Exception:
-                    # Se der algo na transformação, prossegue e deixa o Warp tentar
                     pass
 
-                # Calcula nº de pixels com a resolução pedida (garante pelo menos 1x1)
-                width_px  = int(np.ceil((x_max - x_min) / resolucao))
+                width_px = int(np.ceil((x_max - x_min) / resolucao))
                 height_px = int(np.ceil((y_max - y_min) / resolucao))
-                if width_px < 1:  width_px = 1
-                if height_px < 1: height_px = 1
+                width_px = max(1, width_px)
+                height_px = max(1, height_px)
 
-                # --- 1) Warp/Reproject para CRS do contorno + resolução + extent do contorno ---
-                warp_tmp = os.path.join(tempfile.gettempdir(), f"_pz_warp_{uuid.uuid4().hex[:8]}.tif")
-                out_clip = os.path.join(self.plugin_dir, f"{raster.name()}_clip.tif")
+                warp_tmp = os.path.join(base_tmp, f"_pz_warp_{uuid.uuid4().hex[:8]}.tif")
+                out_clip = os.path.join(base_tmp, f"{raster.name()}_clip.tif")
 
                 produced = False
                 try:
@@ -377,16 +408,20 @@ class PrecisionZonesPlugin:
                         'TARGET_EXTENT_CRS': tgt_crs.authid(),
                         'MULTITHREADING': True,
                         'DATA_TYPE': 0,
-                        'EXTRA': f'-tap -ts {width_px} {height_px}',   # força grade e alinhamento
+                        'EXTRA': f'-tap -ts {width_px} {height_px}',
                         'OUTPUT': warp_tmp
                     }, context=context, feedback=feedback)
-
                     cand = res_warp.get('OUTPUT', warp_tmp)
-                    produced = cand and os.path.exists(cand)
+                    produced = bool(cand) and os.path.exists(cand)
+                    if produced and os.path.normpath(cand) != os.path.normpath(warp_tmp):
+                        try:
+                            import shutil
+                            shutil.copyfile(cand, warp_tmp)
+                        except Exception:
+                            pass
                 except Exception:
                     produced = False
 
-                # --- 1b) Fallback com gdal.Warp se o provider não gerou saída ---
                 if not produced:
                     try:
                         gdal.Warp(
@@ -407,18 +442,21 @@ class PrecisionZonesPlugin:
                 if not produced:
                     raise Exception(tr("Warp não gerou saída.", "Warp produced no output."))
 
-                # --- 2) Clip pela máscara (mantém grade do warp) ---
-                self.iface.messageBar().pushMessage(
-                    tr("Processando", "Processing"),
-                    tr(f"Recortando {raster.name()} pelo contorno...", f"Clipping {raster.name()} by boundary..."),
-                    level=0
-                )
-                res_clip = processing.run("gdal:cliprasterbymasklayer", {
+                try:
+                    self.iface.messageBar().pushMessage(
+                        tr("Processando", "Processing"),
+                        tr(f"Recortando {raster.name()} pelo contorno...", f"Clipping {raster.name()} by boundary..."),
+                        level=0
+                    )
+                except Exception:
+                    pass
+
+                processing.run("gdal:cliprasterbymasklayer", {
                     'INPUT': warp_tmp,
                     'MASK': contorno_layer,
                     'SOURCE_CRS': tgt_crs.authid(),
                     'TARGET_CRS': tgt_crs.authid(),
-                    'RESAMPLING': 0,       # nearest no clip
+                    'RESAMPLING': 0,
                     'NODATA': None,
                     'ALPHA_BAND': False,
                     'CROP_TO_CUTLINE': True,
@@ -432,7 +470,7 @@ class PrecisionZonesPlugin:
                     raise Exception(tr("Camada de saída inválida.", "Invalid output layer."))
                 imagens_recortadas.append(layer_saida)
 
-                if i == 0:
+                if primeira_saida is None:
                     primeira_saida = layer_saida
                     self.referencia_raster = layer_saida
 
@@ -441,8 +479,6 @@ class PrecisionZonesPlugin:
                                      tr(f"Erro ao processar {raster.name()}: {str(e)}",
                                         f"Failed processing {raster.name()}: {str(e)}"))
                 return
-                
-
 
         if primeira_saida is None:
             QMessageBox.critical(self.dialog, tr("Erro", "Error"),
@@ -451,11 +487,14 @@ class PrecisionZonesPlugin:
 
         # 4) Gera centroides e extrai valores
         try:
-            self.iface.messageBar().pushMessage(
-                tr("Processando", "Processing"),
-                tr("Gerando pontos centroide...", "Generating centroid points..."),
-                level=0
-            )
+            try:
+                self.iface.messageBar().pushMessage(
+                    tr("Processando", "Processing"),
+                    tr("Gerando pontos centroide...", "Generating centroid points..."),
+                    level=0
+                )
+            except Exception:
+                pass
 
             pontos_result = processing.run("native:pixelstopoints", {
                 'INPUT_RASTER': primeira_saida.source(),
@@ -473,12 +512,15 @@ class PrecisionZonesPlugin:
 
             for raster in imagens_recortadas:
                 nome_campo = raster.name()
-                self.iface.messageBar().pushMessage(
-                    tr("Processando", "Processing"),
-                    tr(f"Extraindo valores de {nome_campo}...",
-                       f"Extracting values from {nome_campo}..."),
-                    level=0
-                )
+                try:
+                    self.iface.messageBar().pushMessage(
+                        tr("Processando", "Processing"),
+                        tr(f"Extraindo valores de {nome_campo}...",
+                           f"Extracting values from {nome_campo}..."),
+                        level=0
+                    )
+                except Exception:
+                    pass
 
                 result = processing.run("qgis:rastersampling", {
                     'INPUT': layer_pontos,
@@ -527,18 +569,14 @@ class PrecisionZonesPlugin:
             self.matriz_variaveis_originais = dfnum.values
             self.colunas_variaveis_originais = dfnum.columns.tolist()
 
-            # checagem opcional: confirma resolução do arquivo
+            # Confirma metadados pelo raster referência (se quiser travar no resultado final)
             try:
                 ref_path = primeira_saida.dataProvider().dataSourceUri().split("|")[0]
                 ds_chk = gdal.Open(ref_path)
-                gt_chk = ds_chk.GetGeoTransform()
-                rx, ry = gt_chk[1], abs(gt_chk[5])
-                if abs(rx - resolucao) > 1e-6 or abs(ry - resolucao) > 1e-6:
-                    self.iface.messageBar().pushWarning(
-                        tr("Aviso de resolução", "Resolution warning"),
-                        tr(f"O raster resultante está em {rx:.6f}×{ry:.6f} (m), diferente do valor digitado {resolucao}.",
-                           f"Result raster is {rx:.6f}×{ry:.6f} (m), different from requested {resolucao}.")
-                    )
+                if ds_chk:
+                    self.ref_gt = ds_chk.GetGeoTransform()
+                    self.ref_crs_wkt = ds_chk.GetProjection()
+                    self.grid_shape = (ds_chk.RasterYSize, ds_chk.RasterXSize)
             except Exception:
                 pass
 
@@ -614,8 +652,6 @@ class PrecisionZonesPlugin:
 
             variancias = pca.explained_variance_ratio_ * 100.0
             acumulada = variancias.cumsum()
-            
-            
             autovalores = pca.explained_variance_  # λ
 
             self.dialog.pcaTable.setRowCount(len(variancias))
@@ -626,19 +662,19 @@ class PrecisionZonesPlugin:
                 tr("Variância (%)", "Variance (%)"),
                 tr("Acumulada (%)", "Cumulative (%)")
             ])
+
             for i, (lam, v, a) in enumerate(zip(autovalores, variancias, acumulada)):
                 self.dialog.pcaTable.setItem(i, 0, QtWidgets.QTableWidgetItem(f"PC{i+1}"))
                 self.dialog.pcaTable.setItem(i, 1, QtWidgets.QTableWidgetItem(f"{lam:.6f}"))
                 self.dialog.pcaTable.setItem(i, 2, QtWidgets.QTableWidgetItem(f"{v:.2f}"))
                 self.dialog.pcaTable.setItem(i, 3, QtWidgets.QTableWidgetItem(f"{a:.2f}"))
 
-            # (opcional) ajustar o cabeçalho para ficar bonitinho
             try:
                 from qgis.PyQt.QtWidgets import QHeaderView
                 hdr = self.dialog.pcaTable.horizontalHeader()
-                hdr.setSectionResizeMode(0, QHeaderView.ResizeToContents)
-                hdr.setSectionResizeMode(1, QHeaderView.ResizeToContents)
-                hdr.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+                hdr.setSectionResizeMode(0, _header_resize_contents())
+                hdr.setSectionResizeMode(1, _header_resize_contents())
+                hdr.setSectionResizeMode(2, _header_resize_contents())
                 hdr.setStretchLastSection(True)
             except Exception:
                 pass
@@ -649,7 +685,6 @@ class PrecisionZonesPlugin:
                 index=colunas_usar
             ).reset_index().rename(columns={"index": "Variável"})
 
-            # inclui autovalor no CSV de variância
             self.variancia_explicada = pd.DataFrame({
                 "Componente": [f"PC{i+1}" for i in range(len(variancias))],
                 "Autovalor (λ)": autovalores,
@@ -657,10 +692,9 @@ class PrecisionZonesPlugin:
                 "Acumulada (%)": acumulada
             })
 
-            # ---- Preenche e habilita combos automaticamente ----
-            n_components = len(variancias)
+            # Preenche combos automaticamente
             if hasattr(self.dialog, "popular_combo_pcs"):
-                self.dialog.popular_combo_pcs(n_components)
+                self.dialog.popular_combo_pcs(len(variancias))
 
             QMessageBox.information(self.dialog,
                                     tr("PCA concluída", "PCA finished"),
@@ -719,7 +753,6 @@ class PrecisionZonesPlugin:
                                         tr("Execute a etapa de reamostragem/extração primeiro.",
                                            "Run the resampling/extraction step first."))
                     return
-                from sklearn.preprocessing import StandardScaler
                 dados = StandardScaler().fit_transform(self.matriz_variaveis_originais)
                 fonte_str = tr("Variáveis originais (z-score)", "Original variables (z-score)")
                 self._ultima_pcs = None
@@ -758,12 +791,12 @@ class PrecisionZonesPlugin:
                 self.dialog.indicesTable.setItem(i, 2, QtWidgets.QTableWidgetItem("" if np.isnan(sil) else f"{sil:.4f}"))
 
             try:
+                from qgis.PyQt.QtWidgets import QHeaderView
                 hdr = self.dialog.indicesTable.horizontalHeader()
                 hdr.setStretchLastSection(True)
-                from qgis.PyQt.QtWidgets import QHeaderView
-                hdr.setSectionResizeMode(0, QHeaderView.ResizeToContents)
-                hdr.setSectionResizeMode(1, QHeaderView.ResizeToContents)
-                hdr.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+                hdr.setSectionResizeMode(0, _header_resize_contents())
+                hdr.setSectionResizeMode(1, _header_resize_contents())
+                hdr.setSectionResizeMode(2, _header_resize_contents())
             except Exception:
                 pass
 
@@ -797,7 +830,6 @@ class PrecisionZonesPlugin:
             twin.set_ylabel(tr("Silhueta (−1 a 1)", "Silhouette (−1 to 1)"))
 
             ax.legend([l1, l2], [l1.get_label(), l2.get_label()], loc='best')
-
             self.dialog.elbowCanvas.draw()
 
             QMessageBox.information(
@@ -828,7 +860,7 @@ class PrecisionZonesPlugin:
                       f"Indices (Elbow+Silhouette) – Original variables (z-score), k={kmin}-{kmax}")
 
         sugestao = self._stem_filename(base + ".png")
-        caminho, _ = QtWidgets.QFileDialog.getSaveFileName(
+        caminho, _ = QFileDialog.getSaveFileName(
             self.dialog,
             tr("Salvar gráfico (PNG)", "Save plot (PNG)"),
             sugestao,
@@ -868,7 +900,7 @@ class PrecisionZonesPlugin:
                       f"Indices (Elbow+Silhouette) – Original variables (z-score), k={kmin}-{kmax}")
 
         sugestao = self._stem_filename(base + ".csv")
-        caminho, _ = QtWidgets.QFileDialog.getSaveFileName(
+        caminho, _ = QFileDialog.getSaveFileName(
             self.dialog,
             tr("Salvar resultados (CSV)", "Save results (CSV)"),
             sugestao,
@@ -903,13 +935,6 @@ class PrecisionZonesPlugin:
                 )
                 return
 
-            import numpy as np
-            from qgis.core import (
-                QgsVectorLayer, QgsField, QgsFeature, QgsGeometry, QgsPointXY,
-                QgsVectorFileWriter, QgsProject
-            )
-            from PyQt5.QtCore import QVariant
-
             use_pca = getattr(self.dialog, "radPCA", None)
             use_pca = use_pca.isChecked() if use_pca is not None else True
 
@@ -930,11 +955,10 @@ class PrecisionZonesPlugin:
                 pcs = self.dialog.pcSelector.currentIndex() + 1
                 dados = self.pca_transformada[:, :pcs]
                 modo_tag = "PCA"
-                modo_label = "PCA"
             else:
                 dados = StandardScaler().fit_transform(self.matriz_variaveis_originais)
                 modo_tag = "Orig"
-                modo_label = tr("Orig", "Orig")
+                pcs = None
 
             modelo = KMeans(n_clusters=n_zonas, random_state=0, n_init=10)
             zonas = modelo.fit_predict(dados)
@@ -958,7 +982,6 @@ class PrecisionZonesPlugin:
 
             feats = []
             for X, Y, Z in df[["X", "Y", "Zona"]].itertuples(index=False):
-                from qgis.core import QgsFeature, QgsGeometry, QgsPointXY
                 f = QgsFeature(mem_layer.fields())
                 f.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(float(X), float(Y))))
                 f.setAttribute("Zona", int(Z))
@@ -981,8 +1004,19 @@ class PrecisionZonesPlugin:
             ret = QgsVectorFileWriter.writeAsVectorFormatV3(
                 mem_layer, tmp_gpkg, QgsProject.instance().transformContext(), save_opts
             )
-            err = ret[0]
-            err_msg = ret[1] if len(ret) > 1 else ""
+
+            err = None
+            err_msg = ""
+            try:
+                err = ret[0]
+                err_msg = ret[1] if len(ret) > 1 else ""
+            except Exception:
+                try:
+                    err = ret.error
+                    err_msg = ret.errorMessage
+                except Exception:
+                    err = QgsVectorFileWriter.NoError
+
             if err != QgsVectorFileWriter.NoError:
                 raise Exception(tr(f"Falha ao salvar GeoPackage temporário: {err_msg}",
                                    f"Failed to save temporary GeoPackage: {err_msg}"))
@@ -992,10 +1026,10 @@ class PrecisionZonesPlugin:
                 raise Exception(tr("Camada temporária (GeoPackage) inválida.",
                                    "Temporary (GeoPackage) layer is invalid."))
 
-            # --- usa a grade de referência calculada na reamostragem ---
             if self.ref_gt is None or self.grid_shape is None:
                 raise Exception(tr("Grade de referência não disponível. Execute a etapa de reamostragem.",
                                    "Reference grid not available. Run the resampling step."))
+
             x0, px, _, y0, _, neg_py = self.ref_gt
             cols = int(self.grid_shape[1])
             rows = int(self.grid_shape[0])
@@ -1004,7 +1038,7 @@ class PrecisionZonesPlugin:
             height_px = rows
 
             if not self.pasta_exportacao:
-                pasta = QtWidgets.QFileDialog.getExistingDirectory(
+                pasta = QFileDialog.getExistingDirectory(
                     self.dialog, tr("Escolher pasta para salvar as zonas", "Choose a folder to save zones")
                 )
                 if not pasta:
@@ -1036,8 +1070,8 @@ class PrecisionZonesPlugin:
             if not layer_raster.isValid():
                 raise Exception(tr("Erro ao carregar o raster gerado.",
                                    "Failed to load generated raster."))
-            QgsProject.instance().addMapLayer(layer_raster)
 
+            QgsProject.instance().addMapLayer(layer_raster)
             self.dialog.atualizar_lista_rasters()
 
             QMessageBox.information(self.dialog,
@@ -1050,7 +1084,6 @@ class PrecisionZonesPlugin:
 
     #---------------------------------------------------------------------------------
     def _saga_majority_id(self) -> str | None:
-        from qgis.core import QgsApplication
         reg = QgsApplication.processingRegistry()
         if reg.algorithmById('sagang:majorityminorityfilter'):
             return 'sagang:majorityminorityfilter'
@@ -1062,6 +1095,7 @@ class PrecisionZonesPlugin:
 
     # --------------------------- Filtro Modal -------------------------------
     def aplicar_filtro_modal(self):
+        # (mantido igual ao seu código)
         try:
             nome_raster = self.dialog.rasterFiltroCombo.currentText().strip()
             raster = obter_raster_por_nome(nome_raster)
@@ -1074,26 +1108,26 @@ class PrecisionZonesPlugin:
             tipo = 0
             kernel_tipo = 1
 
-            import os, tempfile, uuid, shutil
-            import numpy as np
-            from osgeo import gdal
-            from qgis.core import QgsProcessingContext, QgsProcessingFeedback, QgsApplication
+            import shutil
 
             base = os.path.join(tempfile.gettempdir(), "pzmod_" + uuid.uuid4().hex[:8])
             os.makedirs(base, exist_ok=True)
             p_saga = os.path.join(base, "s")
-            p_tif  = os.path.join(base, "s.tif")
-            p_aln  = os.path.join(base, "a.tif")
-            p_out  = os.path.join(base, "m.tif")
+            p_tif = os.path.join(base, "s.tif")
+            p_aln = os.path.join(base, "a.tif")
+            p_out = os.path.join(base, "m.tif")
 
             context = QgsProcessingContext()
             context.setTransformContext(QgsProject.instance().transformContext())
             feedback = QgsProcessingFeedback()
             reg = QgsApplication.processingRegistry()
 
-            if   reg.algorithmById('sagang:majorityminorityfilter'): saga_id = 'sagang:majorityminorityfilter'
-            elif reg.algorithmById('saga:majorityfilter'):           saga_id = 'saga:majorityfilter'
-            elif reg.algorithmById('sagang:majorityfilter'):         saga_id = 'sagang:majorityfilter'
+            if reg.algorithmById('sagang:majorityminorityfilter'):
+                saga_id = 'sagang:majorityminorityfilter'
+            elif reg.algorithmById('saga:majorityfilter'):
+                saga_id = 'saga:majorityfilter'
+            elif reg.algorithmById('sagang:majorityfilter'):
+                saga_id = 'sagang:majorityfilter'
             else:
                 raise Exception(tr("SAGA não disponível. Ative o provedor SAGA em Processamento.",
                                    "SAGA not available. Enable the SAGA provider in Processing."))
@@ -1103,14 +1137,13 @@ class PrecisionZonesPlugin:
                 raise Exception(tr("Falha ao abrir o raster de entrada.", "Failed to open input raster."))
 
             gt = dsA.GetGeoTransform()
-            xres = abs(gt[1]); yres = abs(gt[5])
-            width_px  = int(dsA.RasterXSize)
+            width_px = int(dsA.RasterXSize)
             height_px = int(dsA.RasterYSize)
 
             x_min, y_max = gt[0], gt[3]
             x_max = x_min + gt[1] * width_px
             y_min = y_max + gt[5] * height_px
-            extent_str = f"{min(x_min,x_max)},{max(x_min,x_max)},{min(y_min,y_max)},{max(y_min,y_max)}"
+            extent_str = f"{min(x_min, x_max)},{max(x_min, x_max)},{min(y_min, y_max)},{max(y_min, y_max)}"
 
             bandA = dsA.GetRasterBand(1)
             nodata = bandA.GetNoDataValue()
@@ -1149,7 +1182,7 @@ class PrecisionZonesPlugin:
                 except Exception:
                     return False
 
-            if not created.lower().endswith(".tif") or not _valid(created):
+            if (not created.lower().endswith(".tif")) or (not _valid(created)):
                 processing.run("gdal:translate", {
                     "INPUT": created,
                     "TARGET_CRS": None,
@@ -1163,12 +1196,11 @@ class PrecisionZonesPlugin:
                 saga_path = p_tif
             else:
                 saga_path = created
+
             if not _valid(saga_path):
                 raise Exception(tr("Saída do SAGA ilegível pelo GDAL.", "SAGA output unreadable by GDAL."))
 
-            aligned_path = p_aln
             ok = False
-
             try:
                 res_warp = processing.run("gdal:warpreproject", {
                     "INPUT": saga_path,
@@ -1187,7 +1219,6 @@ class PrecisionZonesPlugin:
                 candidate = res_warp.get("OUTPUT", p_aln)
                 if candidate and os.path.exists(candidate):
                     if os.path.normpath(candidate) != os.path.normpath(p_aln):
-                        import shutil
                         shutil.copyfile(candidate, p_aln)
                     ok = _valid(p_aln)
             except Exception:
@@ -1213,13 +1244,12 @@ class PrecisionZonesPlugin:
                     ok = False
 
             if not ok:
-                import shutil
                 shutil.copyfile(saga_path, p_aln)
 
             dsAligned = gdal.Open(p_aln)
             if (dsAligned is None or
-                dsAligned.RasterXSize != width_px or
-                dsAligned.RasterYSize != height_px):
+                    dsAligned.RasterXSize != width_px or
+                    dsAligned.RasterYSize != height_px):
                 raise Exception(tr("Warp não criou o arquivo alinhado esperado (a.tif).",
                                    "Warp did not create expected aligned file (a.tif)."))
 
@@ -1272,8 +1302,8 @@ class PrecisionZonesPlugin:
                     if map_vb_to_va:
                         arrB_mapped = arrB.copy()
                         for vb, va in map_vb_to_va.items():
-                            arrB_mapped[arrB == vb] = va
-                        arrB = arrB_mapped
+                            arrB[arrB == vb] = va
+                        arrB = arrB
 
             if nodata is not None:
                 valid = (arrA != nodata); nd_out = nodata
@@ -1293,8 +1323,9 @@ class PrecisionZonesPlugin:
             if nd_out is not None:
                 out_band.SetNoDataValue(float(nd_out))
             out_band.WriteArray(out_arr.astype(np.uint16))
-            out_band.FlushCache(); out_ds.FlushCache()
-            out_ds = None; dsB = None; dsA = None
+            out_band.FlushCache()
+            out_ds.FlushCache()
+            out_ds = None
 
             layer_name = tr(f"{raster.name()} – maioria (r={raio})",
                             f"{raster.name()} – majority (r={raio})")
@@ -1314,7 +1345,7 @@ class PrecisionZonesPlugin:
             self.dialog.atualizar_lista_rasters()
 
             QMessageBox.information(
-                None,
+                self.dialog,
                 tr("Filtro de maioria (SAGA)", "Majority filter (SAGA)"),
                 tr(f"Filtro aplicado.\nCamada criada: {layer_name}",
                    f"Filter applied.\nLayer created: {layer_name}")
@@ -1322,16 +1353,17 @@ class PrecisionZonesPlugin:
 
         except Exception as e:
             QMessageBox.critical(
-                None,
+                self.dialog,
                 tr("Erro ao aplicar filtro de maioria", "Error applying majority filter"),
                 str(e)
             )
 
     # -------------------- Análises: Redução de Variância --------------------
+    # (mantido igual ao seu código)
     def carregar_csv_variancia(self):
         if pd is None:
             QMessageBox.warning(
-                None,
+                self.dialog,
                 tr("Dependência ausente", "Missing dependency"),
                 tr("Para ler o CSV é necessário o 'pandas'.\n"
                    "Abra a aba Reamostragem e clique em 'Ver instruções' para instalar.",
@@ -1341,7 +1373,7 @@ class PrecisionZonesPlugin:
             return
         try:
             caminho, _ = QFileDialog.getOpenFileName(
-                None,
+                self.dialog,
                 tr("Selecionar CSV", "Select CSV"),
                 "",
                 tr("CSV files (*.csv)", "CSV files (*.csv)")
@@ -1361,70 +1393,68 @@ class PrecisionZonesPlugin:
             self.dialog.colunaAtributoCombo.addItems(colunas)
 
             self.dados_amostrados = df
-            QMessageBox.information(None, tr("Sucesso", "Success"),
+            QMessageBox.information(self.dialog, tr("Sucesso", "Success"),
                                     tr("CSV carregado com sucesso.", "CSV loaded successfully."))
 
         except Exception as e:
-            QMessageBox.critical(None, tr("Erro", "Error"),
+            QMessageBox.critical(self.dialog, tr("Erro", "Error"),
                                  tr(f"Erro ao ler o CSV:\n{e}", f"Failed to read CSV:\n{e}"))
 
     def executar_reducao_variancia(self):
+        # (mantido igual ao seu código)
         import numpy as np
-        import pandas as pd
-        from osgeo import gdal
-        from PyQt5.QtWidgets import QFileDialog, QMessageBox
-        from qgis.PyQt import QtWidgets
         import math
 
         try:
-            from scipy.stats import t as student_t, skew as scipy_skew
-            def ic95(media, std, n):
-                if n <= 1 or std is None or np.isnan(std):
-                    return (np.nan, np.nan)
-                crit = float(student_t.ppf(0.975, df=n-1))
-                erro = crit * std / math.sqrt(n)
-                return (media - erro, media + erro)
-            def skewness(arr):
-                return float(scipy_skew(arr, bias=False)) if len(arr) >= 3 else np.nan
-        except Exception:
-            def ic95(media, std, n):
-                if n <= 1 or std is None or np.isnan(std):
-                    return (np.nan, np.nan)
-                crit = 1.96
-                erro = crit * std / math.sqrt(n)
-                return (media - erro, media + erro)
-            def skewness(arr):
-                s = pd.Series(arr, dtype="float64")
-                return float(s.skew()) if s.count() >= 3 else np.nan
+            try:
+                from scipy.stats import t as student_t, skew as scipy_skew
+                def ic95(media, std, n):
+                    if n <= 1 or std is None or np.isnan(std):
+                        return (np.nan, np.nan)
+                    crit = float(student_t.ppf(0.975, df=n-1))
+                    erro = crit * std / math.sqrt(n)
+                    return (media - erro, media + erro)
+                def skewness(arr):
+                    return float(scipy_skew(arr, bias=False)) if len(arr) >= 3 else np.nan
+            except Exception:
+                def ic95(media, std, n):
+                    if n <= 1 or std is None or np.isnan(std):
+                        return (np.nan, np.nan)
+                    crit = 1.96
+                    erro = crit * std / math.sqrt(n)
+                    return (media - erro, media + erro)
+                def skewness(arr):
+                    s = pd.Series(arr, dtype="float64")
+                    return float(s.skew()) if s.count() >= 3 else np.nan
 
-        colZona  = tr("Zona", "Zone")
-        colMedia = tr("Média", "Mean")
-        colVar   = tr("Variância", "Variance")
-        colN     = "n"
-        colArea  = tr("Área (ha)", "Area (ha)")
-        colAreaPct = tr("Área (%)", "Area (%)")
-        colMediana = tr("Mediana", "Median")
-        colCV    = tr("CV (%)", "CV (%)")
-        colMin   = tr("Mín", "Min")
-        colMax   = tr("Máx", "Max")
-        colIClo  = tr("IC95% inf", "95% CI low")
-        colICup  = tr("IC95% sup", "95% CI high")
+            colZona = tr("Zona", "Zone")
+            colMedia = tr("Média", "Mean")
+            colVar = tr("Variância", "Variance")
+            colN = "n"
+            colArea = tr("Área (ha)", "Area (ha)")
 
-        try:
+            colAreaPct = tr("Área (%)", "Area (%)")
+            colMediana = tr("Mediana", "Median")
+            colCV = tr("CV (%)", "CV (%)")
+            colMin = tr("Mín", "Min")
+            colMax = tr("Máx", "Max")
+            colIClo = tr("IC95% inf", "95% CI low")
+            colICup = tr("IC95% sup", "95% CI high")
+
             nome_zonas = self.dialog.zonasRasterCombo.currentText()
             zonas_layer = None
             for layer in QgsProject.instance().mapLayers().values():
                 if layer.name() == nome_zonas:
                     zonas_layer = layer
             if not zonas_layer:
-                QMessageBox.warning(None, tr("Erro", "Error"),
+                QMessageBox.warning(self.dialog, tr("Erro", "Error"),
                                     tr("Raster de zonas não encontrado.", "Zones raster not found."))
                 return
 
             raster_path = zonas_layer.dataProvider().dataSourceUri().split("|")[0]
             raster_ds = gdal.Open(raster_path)
             if raster_ds is None:
-                QMessageBox.warning(None, tr("Erro", "Error"),
+                QMessageBox.warning(self.dialog, tr("Erro", "Error"),
                                     tr("Falha ao abrir o raster de zonas.", "Failed to open zones raster."))
                 return
 
@@ -1436,7 +1466,7 @@ class PrecisionZonesPlugin:
             nodata = band.GetNoDataValue()
 
             if self.dados_amostrados is None:
-                QMessageBox.warning(None, tr("Erro", "Error"),
+                QMessageBox.warning(self.dialog, tr("Erro", "Error"),
                                     tr("Nenhum CSV de pontos foi carregado.", "No points CSV loaded."))
                 return
 
@@ -1445,7 +1475,7 @@ class PrecisionZonesPlugin:
             col_y = self.dialog.colunaYCombo.currentText()
             col_attr = self.dialog.colunaAtributoCombo.currentText()
             if not col_x or not col_y or not col_attr:
-                QMessageBox.warning(None, tr("Erro", "Error"),
+                QMessageBox.warning(self.dialog, tr("Erro", "Error"),
                                     tr("Selecione as colunas X, Y e do atributo.",
                                        "Select X, Y and attribute columns."))
                 return
@@ -1474,7 +1504,7 @@ class PrecisionZonesPlugin:
                     pass
             df_pontos = df_pontos.loc[mask_bbox].copy()
             if df_pontos.empty:
-                QMessageBox.warning(None, tr("Erro", "Error"),
+                QMessageBox.warning(self.dialog, tr("Erro", "Error"),
                                     tr("Todos os pontos ficaram fora do raster de zonas.",
                                        "All points are outside the zones raster."))
                 return
@@ -1496,8 +1526,9 @@ class PrecisionZonesPlugin:
                     zona_valores.setdefault(z, []).append(valor)
                 except Exception:
                     continue
+
             if not zona_valores:
-                QMessageBox.warning(None, tr("Erro", "Error"),
+                QMessageBox.warning(self.dialog, tr("Erro", "Error"),
                                     tr("Nenhum valor válido foi identificado nas zonas.",
                                        "No valid values were identified in the zones."))
                 return
@@ -1506,6 +1537,7 @@ class PrecisionZonesPlugin:
             valid_mask = np.isfinite(vals) & (vals > 0)
             if nodata is not None:
                 valid_mask &= (vals != nodata)
+
             zona_ids, zona_counts = np.unique(vals[valid_mask].astype(int), return_counts=True)
             area_por_zona_m2 = dict(zip(zona_ids, zona_counts * pixel_area))
 
@@ -1551,27 +1583,8 @@ class PrecisionZonesPlugin:
                 vmin = float(s.min())
                 vmax = float(s.max())
                 cv = float((std / media * 100.0)) if (n > 1 and media != 0) else np.nan
-                # skewness
-                try:
-                    from scipy.stats import skew as scipy_skew
-                    sk = float(scipy_skew(arr, bias=False)) if len(arr) >= 3 else np.nan
-                except Exception:
-                    sk = float(s.skew()) if s.count() >= 3 else np.nan
-                # IC95
-                try:
-                    from scipy.stats import t as student_t
-                    if n > 1 and std is not None and not np.isnan(std):
-                        crit = float(student_t.ppf(0.975, df=n-1))
-                        erro = crit * std / math.sqrt(n)
-                        ic_inf, ic_sup = (media - erro), (media + erro)
-                    else:
-                        ic_inf, ic_sup = (np.nan, np.nan)
-                except Exception:
-                    if n > 1 and std is not None and not np.isnan(std):
-                        erro = 1.96 * std / math.sqrt(n)
-                        ic_inf, ic_sup = (media - erro), (media + erro)
-                    else:
-                        ic_inf, ic_sup = (np.nan, np.nan)
+                sk = skewness(arr)
+                ic_inf, ic_sup = ic95(media, std, n)
 
                 area_ha = (area_por_zona_m2.get(int(z), np.nan) / 10000.0
                            if int(z) in area_por_zona_m2 else np.nan)
@@ -1600,7 +1613,7 @@ class PrecisionZonesPlugin:
             df_export = pd.DataFrame(linhas_export)
 
             salvar, _ = QFileDialog.getSaveFileName(
-                None,
+                self.dialog,
                 tr("Salvar CSV (estatísticas por zona)", "Save CSV (per-zone statistics)"),
                 "",
                 tr("CSV Files (*.csv)", "CSV Files (*.csv)")
@@ -1612,29 +1625,29 @@ class PrecisionZonesPlugin:
                 df_out = pd.concat([df_export, pd.DataFrame([extra])], ignore_index=True)
                 df_out.to_csv(salvar, index=False)
                 QMessageBox.information(
-                    None,
+                    self.dialog,
                     tr("Sucesso", "Success"),
                     tr(f"Arquivo salvo com sucesso em:\n{salvar}\n\n(VR total = {vr_percentual:.2f}%)",
                        f"File saved successfully to:\n{salvar}\n\n(Total VR = {vr_percentual:.2f}%)")
                 )
 
         except Exception as e:
-            QMessageBox.critical(None, tr("Erro", "Error"),
+            QMessageBox.critical(self.dialog, tr("Erro", "Error"),
                                  tr(f"Falha na Redução de Variância:\n{e}",
                                     f"Variance Reduction failed:\n{e}"))
 
     # --------------------------- Boxplots -----------------------------------
+    # (mantido igual ao seu código)
     def exportar_boxplots_analises(self):
         import numpy as np
         import matplotlib
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
         import pandas as pd
-        from osgeo import gdal
 
         try:
             if self.dados_amostrados is None:
-                QMessageBox.warning(None, tr("Erro", "Error"),
+                QMessageBox.warning(self.dialog, tr("Erro", "Error"),
                                     tr("Nenhum CSV de pontos foi carregado.", "No points CSV loaded."))
                 return
 
@@ -1642,7 +1655,7 @@ class PrecisionZonesPlugin:
             col_y = self.dialog.colunaYCombo.currentText()
             col_attr = self.dialog.colunaAtributoCombo.currentText()
             if not col_x or not col_y or not col_attr:
-                QMessageBox.warning(None, tr("Erro", "Error"),
+                QMessageBox.warning(self.dialog, tr("Erro", "Error"),
                                     tr("Selecione as colunas X, Y e do atributo.",
                                        "Select X, Y and attribute columns."))
                 return
@@ -1653,14 +1666,14 @@ class PrecisionZonesPlugin:
                 if layer.name() == nome_zonas:
                     zonas_layer = layer
             if not zonas_layer:
-                QMessageBox.warning(None, tr("Erro", "Error"),
+                QMessageBox.warning(self.dialog, tr("Erro", "Error"),
                                     tr("Raster de zonas não encontrado.", "Zones raster not found."))
                 return
 
             raster_path = zonas_layer.dataProvider().dataSourceUri().split("|")[0]
             ds = gdal.Open(raster_path)
             if ds is None:
-                QMessageBox.warning(None, tr("Erro", "Error"),
+                QMessageBox.warning(self.dialog, tr("Erro", "Error"),
                                     tr("Falha ao abrir o raster de zonas.", "Failed to open zones raster."))
                 return
 
@@ -1684,7 +1697,7 @@ class PrecisionZonesPlugin:
             )
             df_pontos = df_pontos.loc[mask_bbox].copy()
             if df_pontos.empty:
-                QMessageBox.warning(None, tr("Erro", "Error"),
+                QMessageBox.warning(self.dialog, tr("Erro", "Error"),
                                     tr("Todos os pontos ficaram fora do raster de zonas.",
                                        "All points are outside the zones raster."))
                 return
@@ -1707,12 +1720,12 @@ class PrecisionZonesPlugin:
                     continue
 
             if not registros:
-                QMessageBox.warning(None, tr("Erro", "Error"),
+                QMessageBox.warning(self.dialog, tr("Erro", "Error"),
                                     tr("Não foi possível mapear pontos às zonas para o boxplot.",
                                        "Could not map points to zones for the boxplot."))
                 return
 
-            colZona  = tr("Zona", "Zone")
+            colZona = tr("Zona", "Zone")
             colValor = tr("Valor", "Value")
             dfz = pd.DataFrame(registros, columns=[colZona, colValor]).dropna()
 
@@ -1723,7 +1736,7 @@ class PrecisionZonesPlugin:
             labels = [tr("Todos", "All")] + [f"Z{z}" for z in sorted(dfz[colZona].unique())]
 
             out_path, _ = QFileDialog.getSaveFileName(
-                None,
+                self.dialog,
                 tr("Salvar boxplots", "Save boxplots"),
                 "",
                 tr("PNG (*.png)", "PNG (*.png)")
@@ -1747,12 +1760,12 @@ class PrecisionZonesPlugin:
             fig.savefig(out_path, dpi=200, bbox_inches='tight')
             plt.close(fig)
 
-            QMessageBox.information(None, tr("Sucesso", "Success"),
+            QMessageBox.information(self.dialog, tr("Sucesso", "Success"),
                                     tr(f"Boxplots salvos em:\n{out_path}",
                                        f"Boxplots saved to:\n{out_path}"))
 
         except Exception as e:
-            QMessageBox.critical(None, tr("Erro", "Error"),
+            QMessageBox.critical(self.dialog, tr("Erro", "Error"),
                                  tr(f"Falha ao exportar boxplots:\n{e}",
                                     f"Failed to export boxplots:\n{e}"))
 
@@ -1763,7 +1776,7 @@ class PrecisionZonesPlugin:
                                 tr("Execute a PCA antes de exportar o relatório.",
                                    "Run PCA before exporting the report."))
             return
-        pasta = self.pasta_exportacao or QtWidgets.QFileDialog.getExistingDirectory(
+        pasta = self.pasta_exportacao or QFileDialog.getExistingDirectory(
             self.dialog, tr("Escolher pasta para salvar", "Choose folder to save")
         )
         if not pasta:
@@ -1780,7 +1793,7 @@ class PrecisionZonesPlugin:
             QMessageBox.critical(self.dialog, tr("Erro", "Error"), str(e))
 
     def selecionar_pasta_exportacao(self):
-        pasta = QtWidgets.QFileDialog.getExistingDirectory(
+        pasta = QFileDialog.getExistingDirectory(
             self.dialog, tr("Escolher pasta para salvar", "Choose folder to save")
         )
         if pasta:

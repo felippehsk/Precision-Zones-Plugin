@@ -1,23 +1,34 @@
+# -*- coding: utf-8 -*-
+"""
+Precision Zones - Dialog (PyQt5/PyQt6 compatible via qgis.PyQt)
+Works on QGIS 3 (Qt5) and QGIS 4 (Qt6) with small compatibility fallbacks.
+"""
+from __future__ import annotations
+
 from qgis.PyQt.QtWidgets import (
     QDialog, QTabWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
-    QComboBox, QListWidget, QLineEdit, QTableWidget, QTableWidgetItem,
-    QWidget, QSpinBox, QGroupBox, QRadioButton, QCheckBox, QPlainTextEdit,
-    QMessageBox, QFileDialog
+    QComboBox, QListWidget, QLineEdit, QTableWidget, QWidget, QSpinBox,
+    QGroupBox, QRadioButton, QCheckBox, QPlainTextEdit, QMessageBox, QFileDialog
 )
 from qgis.PyQt import QtWidgets
 from qgis.PyQt.QtCore import Qt, QLocale, QSettings
 from qgis.PyQt.QtGui import QGuiApplication
-from qgis.core import QgsProject, QgsRasterLayer, QgsVectorLayer, QgsWkbTypes, QgsApplication
-from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
+
+from qgis.core import QgsProject, QgsRasterLayer, QgsApplication
+
+# Matplotlib canvas: Qt6 uses qtagg; Qt5 uses qt5agg
+try:
+    from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
+except Exception:
+    from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
+
 from osgeo import gdal, osr
 import numpy as np
 import os
 
-# ---------------------------------- i18n (default EN; PT só se QGIS estiver em PT) ----------------------------------
-from qgis.PyQt.QtCore import QLocale, QSettings
-import os
 
+# ---------------------------------- i18n (default EN; PT só se QGIS estiver em PT) ----------------------------------
 def _resolve_lang_is_pt() -> bool:
     """
     Retorna True SOMENTE quando:
@@ -25,9 +36,8 @@ def _resolve_lang_is_pt() -> bool:
       - Preferência do plugin (QSettings) for 'pt*'; ou
       - QGIS estiver com Override e userLocale começando com 'pt'; ou
       - Locale do sistema começar com 'pt'.
-    Em QUALQUER outro caso, retorna False (ou seja, usa EN).
+    Em QUALQUER outro caso, retorna False (usa EN).
     """
-    # 1) Ambiente (override para testes)
     env = (os.environ.get("PZ_FORCE_LANG", "") or "").strip().lower()
     if env.startswith("pt"):
         return True
@@ -35,28 +45,54 @@ def _resolve_lang_is_pt() -> bool:
         return False
 
     s = QSettings()
-
-    # 2) Preferência opcional do plugin (se quiser expor no futuro)
     pref = (s.value("PrecisionZones/lang", "auto") or "auto").strip().lower()
     if pref.startswith("pt"):
         return True
     if pref.startswith("en"):
         return False
 
-    # 3) Idioma da UI do QGIS quando "Override system locale" está ativo
     override_raw = s.value("locale/overrideFlag", False)
     override = str(override_raw).strip().lower() in ("1", "true", "yes", "y")
     if override:
         ui_locale = (s.value("locale/userLocale", "") or "").strip().lower()
         return ui_locale.startswith("pt")
 
-    # 4) Fallback: apenas PT quando o sistema é PT; caso contrário, EN
     return QLocale().name().lower().startswith("pt")
+
 
 def tr(pt_br: str, en: str) -> str:
     """Default EN; PT somente quando _resolve_lang_is_pt() for True."""
     return pt_br if _resolve_lang_is_pt() else en
 # ------------------------------------------------------------------------------------------------
+
+
+# ------------------------------ Qt5/Qt6 small compat helpers ------------------------------
+def _qt_attr(owner, group, name):
+    """Scoped enum on Qt6 / PyQt 5.15, unscoped name on older Qt5."""
+    scoped = getattr(owner, group, None)
+    if scoped is not None and hasattr(scoped, name):
+        return getattr(scoped, name)
+    return getattr(owner, name)
+
+
+def _align_left_flag():
+    return _qt_attr(Qt, "AlignmentFlag", "AlignLeft")
+
+
+def _set_multiselection(list_widget: QListWidget):
+    """SelectionMode is unscoped on older Qt5 and scoped on Qt6."""
+    list_widget.setSelectionMode(
+        _qt_attr(QtWidgets.QAbstractItemView, "SelectionMode", "MultiSelection")
+    )
+
+
+def _exec_dialog(dlg: QDialog):
+    """QDialog.exec() on Qt6; exec_() remains on Qt5."""
+    fn = getattr(dlg, "exec", None)
+    if fn is None:
+        fn = dlg.exec_
+    return fn()
+# -------------------------------------------------------------------------------------------
 
 
 class _DepsHelpDialog(QDialog):
@@ -93,21 +129,21 @@ class _DepsHelpDialog(QDialog):
 
         btn_copy = QPushButton(tr("Copiar comandos", "Copy commands"))
         btn_copy.clicked.connect(self._copy_cmds)
-        py_lay.addWidget(btn_copy, alignment=Qt.AlignLeft)
+        py_lay.addWidget(btn_copy, alignment=_align_left_flag())
 
         # --- Tab: SAGA NextGen ---
         saga_tab = QWidget()
         tabs.addTab(saga_tab, "SAGA")
         sg_lay = QVBoxLayout(saga_tab)
 
-        _sagaHelp = QtWidgets.QLabel(tr(
+        saga_help = QLabel(tr(
             "Se 'SAGA NextGen' estiver desmarcado: instale o complemento "
             "'Processing Saga NextGen Provider' em Plugins ▶ Gerenciar e Instalar…",
             "If 'SAGA NextGen' is unchecked: install the 'Processing Saga NextGen Provider' plugin in "
             "Plugins ▶ Manage and Install…"
         ))
-        _sagaHelp.setWordWrap(True)
-        sg_lay.addWidget(_sagaHelp)
+        saga_help.setWordWrap(True)
+        sg_lay.addWidget(saga_help)
 
         close_btns = QHBoxLayout()
         close_btn = QPushButton(tr("Fechar", "Close"))
@@ -138,8 +174,7 @@ class PrecisionZonesDialog(QDialog):
         self.ref_crs_wkt = None       # proj WKT
         self.grid_shape = None        # (rows, cols)
 
-        layout = QVBoxLayout()
-        self.setLayout(layout)
+        layout = QVBoxLayout(self)
 
         self.tabs = QTabWidget()
         layout.addWidget(self.tabs)
@@ -147,7 +182,6 @@ class PrecisionZonesDialog(QDialog):
         # ===================== Aba Reamostragem =====================
         self.mainTab = QWidget()
         self.tabs.addTab(self.mainTab, tr("Reamostragem", "Resampling"))
-
         self.mainLayout = QVBoxLayout(self.mainTab)
 
         # --------- Checklist de Dependências (Topo da aba) ----------
@@ -186,7 +220,7 @@ class PrecisionZonesDialog(QDialog):
 
         self.mainLayout.addWidget(QLabel(tr("Rasters disponíveis:", "Available rasters:")))
         self.rasterListWidget = QListWidget()
-        self.rasterListWidget.setSelectionMode(QtWidgets.QAbstractItemView.MultiSelection)
+        _set_multiselection(self.rasterListWidget)
         self.mainLayout.addWidget(self.rasterListWidget)
 
         self.mainLayout.addWidget(QLabel(tr(
@@ -202,19 +236,14 @@ class PrecisionZonesDialog(QDialog):
         ))
         self.mainLayout.addWidget(self.executarButton)
 
-       
         # ===================== Aba PCA =====================
         self.pcaTab = QWidget()
         self.tabs.addTab(self.pcaTab, "PCA")
-
-        # cria o layout da aba PCA (ESSENCIAL!)
         self.pcaLayout = QVBoxLayout(self.pcaTab)
 
-        # botão para executar a PCA
         self.pcaButton = QPushButton(tr("Executar PCA", "Run PCA"))
         self.pcaLayout.addWidget(self.pcaButton)
 
-        # tabela de resultados (inicialmente com 3 colunas; depois o .py ajusta para 4)
         self.pcaTable = QTableWidget()
         self.pcaTable.setColumnCount(4)
         self.pcaTable.setHorizontalHeaderLabels([
@@ -225,7 +254,6 @@ class PrecisionZonesDialog(QDialog):
         ])
         self.pcaLayout.addWidget(self.pcaTable)
 
-        # pasta para salvar relatórios
         self.exportPathButton = QPushButton(tr("Escolher pasta para salvar", "Choose folder to save"))
         self.pcaLayout.addWidget(self.exportPathButton)
 
@@ -254,18 +282,16 @@ class PrecisionZonesDialog(QDialog):
         _pcaExpLay.addWidget(self.btnExportAllPCRasters)
 
         self.pcaLayout.addWidget(self.pcaExportGroup)
-       # Conexões dos botões de exportação (PCA → GeoTIFF)
+
+        # Conexões dos botões de exportação (PCA → GeoTIFF)
         self.btnExportPCRaster.clicked.connect(self._export_selected_pc_as_raster)
         self.btnExportAllPCRasters.clicked.connect(self._export_all_pcs_as_multiband)
-
 
         # ===================== Aba Zonas =====================
         self.zonasTab = QWidget()
         self.tabs.addTab(self.zonasTab, tr("Zonas", "Zones"))
-
         self.zonasLayout = QVBoxLayout(self.zonasTab)
 
-        # Fonte dos dados para clusterização (PCA vs Originais)
         self.grpFonte = QGroupBox(tr("Fonte dos dados para clusterização",
                                      "Data source for clustering"))
         self.radPCA   = QRadioButton(tr("PCA (componentes selecionadas)",
@@ -278,7 +304,6 @@ class PrecisionZonesDialog(QDialog):
         _gLay.addWidget(self.radOrig)
         self.zonasLayout.addWidget(self.grpFonte)
 
-        # Seleção de PCs
         self.pcSelectorLayout = QHBoxLayout()
         self.zonasLayout.addLayout(self.pcSelectorLayout)
 
@@ -287,10 +312,10 @@ class PrecisionZonesDialog(QDialog):
 
         self.pcSelector = QComboBox()
         self.pcSelectorLayout.addWidget(self.pcSelector)
+
         self.radPCA.toggled.connect(self._toggle_pc_selector)
         self._toggle_pc_selector(self.radPCA.isChecked())
 
-        # Range de clusters (Elbow)
         self.clusterRangeLayout = QHBoxLayout()
         self.zonasLayout.addLayout(self.clusterRangeLayout)
 
@@ -320,9 +345,11 @@ class PrecisionZonesDialog(QDialog):
 
         self.indicesTable = QTableWidget()
         self.indicesTable.setColumnCount(3)
-        self.indicesTable.setHorizontalHeaderLabels([tr("Clusters", "Clusters"),
-                                                     tr("Inércia", "Inertia"),
-                                                     tr("Silhueta", "Silhouette")])
+        self.indicesTable.setHorizontalHeaderLabels([
+            tr("Clusters", "Clusters"),
+            tr("Inércia", "Inertia"),
+            tr("Silhueta", "Silhouette")
+        ])
         self.zonasLayout.addWidget(self.indicesTable)
 
         self.elbowCanvas = FigureCanvas(Figure(figsize=(4, 2)))
@@ -337,7 +364,6 @@ class PrecisionZonesDialog(QDialog):
                                                 "Export results (Elbow + Silhouette) [CSV]"))
         self.zonasLayout.addWidget(self.exportZonasButton)
 
-        # Geração final (k escolhido)
         self.finalClusterLayout = QHBoxLayout()
         self.zonasLayout.addLayout(self.finalClusterLayout)
 
@@ -358,7 +384,6 @@ class PrecisionZonesDialog(QDialog):
         # ===================== Aba Filtro Modal =====================
         self.filtroTab = QWidget()
         self.tabs.addTab(self.filtroTab, tr("Filtro Modal", "Mode Filter"))
-
         self.filtroLayout = QVBoxLayout(self.filtroTab)
 
         self.filtroLayout.addWidget(QLabel(tr("Raster de entrada (Zonas):",
@@ -374,6 +399,7 @@ class PrecisionZonesDialog(QDialog):
         self.windowSizeSpin.setSingleStep(2)
         self.windowSizeSpin.setValue(5)
         self.filtroLayout.addWidget(self.windowSizeSpin)
+
         self.filtroLayout.addWidget(QLabel(tr(
             "Tamanho de janela: 3 = 7x7 pixels, 5 = 11x11 pixels, etc.",
             "Window size: 3 = 7x7 pixels, 5 = 11x11 pixels, etc."
@@ -385,16 +411,13 @@ class PrecisionZonesDialog(QDialog):
         # ===================== Aba Análises =====================
         self.analisesTab = QWidget()
         self.tabs.addTab(self.analisesTab, tr("Análises", "Analysis"))
-
         self.analisesLayout = QVBoxLayout(self.analisesTab)
 
-        # Escolha do raster de zonas
         self.analisesLayout.addWidget(QLabel(tr("Raster de Zonas (já no QGIS):",
                                                 "Zones raster (already in QGIS):")))
         self.zonasRasterCombo = QComboBox()
         self.analisesLayout.addWidget(self.zonasRasterCombo)
 
-        # Resultado VR + tabela (mostrados após rodar a análise)
         self.resultadoVRLabel = QLabel("VR: -")
         self.analisesLayout.addWidget(self.resultadoVRLabel)
 
@@ -409,13 +432,11 @@ class PrecisionZonesDialog(QDialog):
         ])
         self.analisesLayout.addWidget(self.resultadoTabela)
 
-        # CSV externo (opcional)
         self.analisesLayout.addWidget(QLabel(tr("Ou carregar CSV com dados externos:",
                                                 "Or load CSV with external data:")))
         self.botaoCarregarCSV = QPushButton(tr("Carregar CSV de pontos", "Load points CSV"))
         self.analisesLayout.addWidget(self.botaoCarregarCSV)
 
-        # Seleção das colunas do CSV
         self.analisesLayout.addWidget(QLabel(tr("Coluna X (longitude):", "X column (longitude):")))
         self.colunaXCombo = QComboBox()
         self.analisesLayout.addWidget(self.colunaXCombo)
@@ -428,22 +449,30 @@ class PrecisionZonesDialog(QDialog):
         self.colunaAtributoCombo = QComboBox()
         self.analisesLayout.addWidget(self.colunaAtributoCombo)
 
-        # >>> Botão da análise
         self.executarAnaliseButton = QPushButton(tr("Executar Redução de Variância",
                                                     "Run Variance Reduction"))
         self.analisesLayout.addWidget(self.executarAnaliseButton)
 
-        # Exportar boxplots
         self.exportarBoxplotsButton = QPushButton(tr("Exportar boxplots (PNG)", "Export boxplots (PNG)"))
         self.analisesLayout.addWidget(self.exportarBoxplotsButton)
 
         # Atualiza combos quando muda de aba Filtro/Análises
         self.tabs.currentChanged.connect(self.atualizar_combo_se_necessario)
 
+        # Rode checklist e atualize combos ao iniciar
+        try:
+            self._check_deps()
+        except Exception:
+            pass
+        try:
+            self.atualizar_lista_rasters()
+        except Exception:
+            pass
+
     # ===================== Funções auxiliares =====================
     def _show_deps_help(self):
         dlg = _DepsHelpDialog(self)
-        dlg.exec_()
+        _exec_dialog(dlg)
 
     def _check_deps(self):
         # pandas
@@ -453,7 +482,7 @@ class PrecisionZonesDialog(QDialog):
         # SAGA provider (NextGen preferencial; aceita 'sagang' ou, se não, 'saga')
         reg = QgsApplication.processingRegistry()
         has_sagang = reg.providerById("sagang") is not None
-        has_saga   = reg.providerById("saga")   is not None
+        has_saga = reg.providerById("saga") is not None
         self.chkSaga.setChecked(bool(has_sagang or has_saga))
 
     def _try_import(self, module_name: str) -> bool:
@@ -471,15 +500,15 @@ class PrecisionZonesDialog(QDialog):
                 self.rasterFiltroCombo.addItem(layer.name())
                 self.zonasRasterCombo.addItem(layer.name())
 
-    def atualizar_combo_se_necessario(self, index):
+    def atualizar_combo_se_necessario(self, index: int):
         aba_filtro_index = self.tabs.indexOf(self.filtroTab)
         aba_analises_index = self.tabs.indexOf(self.analisesTab)
         if index == aba_filtro_index or index == aba_analises_index:
             self.atualizar_lista_rasters()
 
     def _toggle_pc_selector(self, pca_ativo: bool):
-        self.pcSelector.setEnabled(pca_ativo)
-        self.pcSelectorLabel.setEnabled(pca_ativo)
+        self.pcSelector.setEnabled(bool(pca_ativo))
+        self.pcSelectorLabel.setEnabled(bool(pca_ativo))
 
     def atualizar_combo_atributos(self):
         # Mantido como placeholder caso precise no futuro
@@ -493,7 +522,6 @@ class PrecisionZonesDialog(QDialog):
           - pcSelector    (aba Zonas): 1..N (quantas PCs usar no clustering)
         """
         try:
-            # Exportar PC única
             self.pcExportCombo.clear()
             for i in range(n_components):
                 self.pcExportCombo.addItem(f"PC{i+1}", i)  # data = índice 0-based
@@ -501,11 +529,9 @@ class PrecisionZonesDialog(QDialog):
             if self.pcExportCombo.count() > 0:
                 self.pcExportCombo.setCurrentIndex(0)
 
-            # Zonas (clustering): 1..N
             self.pcSelector.clear()
             for i in range(1, n_components + 1):
                 self.pcSelector.addItem(str(i))
-            # respeita o toggle do rádio PCA
             self._toggle_pc_selector(self.radPCA.isChecked())
             if self.pcSelector.count() > 0:
                 self.pcSelector.setCurrentIndex(0)
@@ -523,7 +549,7 @@ class PrecisionZonesDialog(QDialog):
         par = self.parent()
         return getattr(par, name, default) if par is not None else default
 
-    def _ensure_ref_metadata(self):
+    def _ensure_ref_metadata(self) -> bool:
         """
         Garante self.ref_gt, self.ref_crs_wkt e self.grid_shape.
         1) tenta pegar do plugin (via _plugin) / parent();
@@ -532,8 +558,7 @@ class PrecisionZonesDialog(QDialog):
         if self.ref_gt is not None and self.grid_shape is not None and self.ref_crs_wkt is not None:
             return True
 
-        # 1) do plugin/parent
-        gt  = self._fetch_parent_attr("ref_gt", None)
+        gt = self._fetch_parent_attr("ref_gt", None)
         wkt = self._fetch_parent_attr("ref_crs_wkt", None)
         shape = self._fetch_parent_attr("grid_shape", None)
         if gt is not None and wkt is not None and shape is not None:
@@ -542,17 +567,16 @@ class PrecisionZonesDialog(QDialog):
             self.grid_shape = shape
             return True
 
-        # 2) inferir do primeiro raster selecionado
+        # inferir do primeiro raster selecionado
         try:
             sel = self.rasterListWidget.selectedItems()
             if not sel:
-                # tenta do combo filtro/analises (qualquer um)
                 name = self.rasterFiltroCombo.currentText() or self.zonasRasterCombo.currentText()
             else:
                 name = sel[0].text()
             if not name:
                 return False
-            # localizar layer
+
             ref_layer = None
             for lyr in QgsProject.instance().mapLayers().values():
                 if isinstance(lyr, QgsRasterLayer) and lyr.name() == name:
@@ -584,11 +608,14 @@ class PrecisionZonesDialog(QDialog):
         except Exception:
             return None
 
-    def _write_geotiff_from_array(self, array2d: np.ndarray,
-                                  geotransform: tuple,
-                                  crs_wkt: str,
-                                  out_path: str,
-                                  nodata_value: float = -9999.0):
+    def _write_geotiff_from_array(
+        self,
+        array2d: np.ndarray,
+        geotransform: tuple,
+        crs_wkt: str,
+        out_path: str,
+        nodata_value: float = -9999.0
+    ):
         """Escreve um GeoTIFF Float32 a partir de um array 2D e metadados da raster de referência."""
         rows, cols = array2d.shape
         driver = gdal.GetDriverByName("GTiff")
@@ -628,10 +655,7 @@ class PrecisionZonesDialog(QDialog):
         return scores, scores.shape[1] if hasattr(scores, "shape") and len(scores.shape) == 2 else 0
 
     def _resolve_points_df(self):
-        """
-        Tenta obter o DataFrame de pontos (com colunas X,Y) do plugin/parent: dados_amostrados.
-        Retorna o DF ou None.
-        """
+        """Tenta obter o DataFrame de pontos (com colunas X,Y) do plugin/parent: dados_amostrados."""
         return self._fetch_parent_attr("dados_amostrados", None)
 
     def _maybe_autofill_pc_combo(self):
@@ -644,7 +668,6 @@ class PrecisionZonesDialog(QDialog):
 
     def _export_selected_pc_as_raster(self):
         try:
-            # Garante metadados de referência
             if not self._ensure_ref_metadata():
                 QMessageBox.warning(self, tr("Erro", "Error"),
                                     tr("Metadados do raster de referência ausentes. "
@@ -653,10 +676,8 @@ class PrecisionZonesDialog(QDialog):
                                        "Select a raster in the Resampling tab (or run that step)."))
                 return
 
-            # Garante que o combo tem PCs
             self._maybe_autofill_pc_combo()
 
-            # Determina índice da PC
             pc_idx = self.pcExportCombo.currentData()
             if pc_idx is None:
                 txt = self.pcExportCombo.currentText().strip().upper()
@@ -670,7 +691,6 @@ class PrecisionZonesDialog(QDialog):
                                     tr("Nenhuma PC selecionada.", "No PC selected."))
                 return
 
-            # Obtém scores e DF de pontos
             scores, ncomp = self._resolve_pca_scores()
             if scores is None or ncomp == 0:
                 QMessageBox.warning(self, tr("Erro", "Error"),
@@ -689,7 +709,6 @@ class PrecisionZonesDialog(QDialog):
                                        "Points (X,Y) not found. Run resampling in the plugin."))
                 return
 
-            # Arquivo de saída
             sugestao = f"PC{pc_idx+1}.tif"
             out_path, _ = QFileDialog.getSaveFileName(
                 self,
@@ -702,12 +721,10 @@ class PrecisionZonesDialog(QDialog):
             if not out_path.lower().endswith(".tif"):
                 out_path += ".tif"
 
-            # Monta raster
             rows, cols = self.grid_shape
             nodata_value = -9999.0
             arr = np.full((rows, cols), nodata_value, dtype=np.float32)
 
-            # Segurança quanto ao tamanho
             min_n = min(len(df), scores.shape[0])
             vals = scores[:min_n, pc_idx].astype(np.float32)
 
@@ -719,7 +736,6 @@ class PrecisionZonesDialog(QDialog):
                 if 0 <= r < rows and 0 <= c < cols:
                     arr[r, c] = vals[i]
 
-            # Grava GeoTIFF
             self._write_geotiff_from_array(arr, self.ref_gt, self.ref_crs_wkt, out_path, nodata_value=nodata_value)
 
             QMessageBox.information(self, tr("Concluído", "Done"),
@@ -730,7 +746,6 @@ class PrecisionZonesDialog(QDialog):
 
     def _export_all_pcs_as_multiband(self):
         try:
-            # Garante metadados de referência
             if not self._ensure_ref_metadata():
                 QMessageBox.warning(self, tr("Erro", "Error"),
                                     tr("Metadados do raster de referência ausentes. "
@@ -773,7 +788,6 @@ class PrecisionZonesDialog(QDialog):
             if ds is None:
                 raise RuntimeError(tr("Falha ao criar GeoTIFF multibanda.", "Failed to create multiband GeoTIFF."))
 
-            # GeoTransform/Proj
             ds.SetGeoTransform(self.ref_gt)
             if self.ref_crs_wkt:
                 srs = osr.SpatialReference()
@@ -785,6 +799,7 @@ class PrecisionZonesDialog(QDialog):
             for b in range(nb):
                 band_arr = np.full((rows, cols), nodata_value, dtype=np.float32)
                 vals = scores[:min_n, b].astype(np.float32)
+
                 for i, (x, y) in enumerate(df.loc[:min_n-1, ["X", "Y"]].itertuples(index=False, name=None)):
                     rc = self._xy_to_rowcol(float(x), float(y))
                     if rc is None:
@@ -807,4 +822,3 @@ class PrecisionZonesDialog(QDialog):
                                        "Multiband PCs GeoTIFF exported successfully."))
         except Exception as e:
             QMessageBox.critical(self, tr("Erro ao exportar", "Export error"), str(e))
-

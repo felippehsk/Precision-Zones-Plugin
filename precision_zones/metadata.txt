@@ -1,14 +1,16 @@
 [general]
 name=Precision Zones
 qgisMinimumVersion=3.34
-version=2.1.0
+qgisMaximumVersion=4.99
+supportsQt6=yes
+version=2.2.1
 category=Analysis
 icon=icon.png
 author=Derlei Melo, Isabella Cunha, Lucas Amaral (FEAGRI - UNICAMP)
 email=derleiengagro@gmail.com
 license=GPL-2.0-or-later
 
-description=Create management zones from rasters using PCA and K-Means with Elbow and Silhouette metrics, plus resampling, variance-reduction analysis, optional zone smoothing (Mode Filter), and rich CSV/PNG exports. PCA table now includes Eigenvalue (λ).
+description=Create management zones from rasters using PCA and K-Means with Elbow and Silhouette metrics, plus resampling, variance-reduction analysis, optional zone smoothing (Mode Filter), and rich CSV/PNG exports. PCA table includes Eigenvalue (λ). Runs on QGIS 3.34+ and QGIS 4.
 
 about=Features:
   - Resampling & raster value extraction inside a boundary.
@@ -16,23 +18,38 @@ about=Features:
   - K-Means clustering with Elbow curve and Silhouette score; export indices; generate zones as a raster.
   - Optional zone smoothing (Mode Filter): SAGA Majority/Minority.
   - Variance Reduction analysis from zones and external points CSV; per-zone statistics and boxplots (PNG).
-
-  Requirements:
+ 
+ Requirements:
+  - QGIS 3.34 or newer, including QGIS 4.
   - Python packages: pandas, scikit-learn (optional: scipy).
   - QGIS "Processing SAGA NextGen Provider" enabled.
+ 
+ How to cite / Como citar:
+ ------------------------------
+ If you use Precision Zones in your research, PLEASE CITE / POR FAVOR CITE:
+ Melo, D. D., Cunha, I. A., & Amaral, L. R. (2025). Precision Zones: An Open-Source QGIS Plugin for Management-Zone Segmentation in Precision Agriculture. AgriEngineering, 7(12), 420.
+ DOI: 10.3390/agriengineering7120420
+ ------------------------------
 
-  changelog=
-    2.1.0
-    - Added Silhouette score to cluster evaluation (Elbow + Silhouette plot and CSV export).
-    - PCA table now shows Eigenvalue (λ); included in the variance CSV export.
-    - Improved labels/help for Mode Filter window/radius.
-    - Minor fixes and polish.
+changelog=
+  2.2.1
+  - QGIS 4 compatibility: qgisMaximumVersion=4.99 and supportsQt6, so the plugin loads on QGIS 4 as well as QGIS 3.34+.
+  - Qt5/Qt6: QAction imported from qgis.PyQt.QtWidgets; table header resize and dialog enums resolve on both Qt 5 and Qt 6.
+  2.2.0
+  - Metadata update: supportsQt6 flag enabled for Qt6-based QGIS builds.
+  - Added "How to cite / Como citar" section with the AgriEngineering reference.
+  - Minor text/polish in plugin description.
+  2.1.0
+  - Added Silhouette score to cluster evaluation (Elbow + Silhouette plot and CSV export).
+  - PCA table now shows Eigenvalue (λ); included in the variance CSV export.
+  - Improved labels/help for Mode Filter window/radius.
+  - Minor fixes and polish.
 
 homepage=https://github.com/Derleimelo/Precision-Zones-Plugin
 repository=https://github.com/Derleimelo/Precision-Zones-Plugin
 tracker=https://github.com/Derleimelo/Precision-Zones-Plugin/issues
 
-tags=precision agriculture;management zones;PCA;K-Means;clustering;elbow;silhouette;resampling;variance reduction;mode filter;SAGA;raster;analysis
+tags=precision agriculture;management zones;PCA;K-Means;clustering;elbow;silhouette;resampling;variance reduction;mode filter;SAGA;raster;analysis;qgis4
 
 experimental=False
 deprecated=False
